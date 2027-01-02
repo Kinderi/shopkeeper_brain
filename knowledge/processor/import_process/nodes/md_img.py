@@ -2,10 +2,13 @@ import base64
 import json
 import os
 import re
+import time
+from collections import deque
 from dataclasses import dataclass
 from logging import Logger
 from pathlib import Path
-from typing import Tuple, List, Optional, Dict
+from threading import Lock
+from typing import Tuple, List, Optional, Dict, Deque
 
 from langchain_openai import OpenAI
 from sympy.codegen.ast import none
@@ -58,7 +61,6 @@ class MdFileHandler:
             md_content = f.read()
 
         images_dir = md_path_obj.parent / "images"
-        print("images_dir",images_dir)
         return md_content, md_path_obj, images_dir
 
     def backup(self):
@@ -205,6 +207,8 @@ class VLMSummarizer:
     def __init__(self, logger: Logger, node_name: str):
         self.logger = logger
         self.node_name = node_name
+        self.stampts_deque:Deque[float] = deque()
+        self.lock: Lock = Lock()
 
     def summarize_all(self, document_name:str, imageinfo_list:List[ImageInfo], vl_model:str, requests_per_minute:int=5) -> Dict[str,str]:
         """
@@ -232,6 +236,7 @@ class VLMSummarizer:
 
         for image_info in imageinfo_list:
             # 限流 requests_per_minute
+            self._enforce_rate_limit(requests_per_minute)
 
             # 调用VLM获取摘要
             summary = self._summarize_one(image_info, openai_client, vl_model, document_name)
@@ -257,8 +262,6 @@ class VLMSummarizer:
         # 图片转 Base64
         with open(image_info.path, "rb") as f:
             base64_image = base64.b64encode(f.read()).decode("utf-8")
-
-        print(base64_image)
 
         # 调用 VLM
         response = openai_client.chat.completions.create(
@@ -294,6 +297,29 @@ class VLMSummarizer:
 
         summary = response.choices[0].message.content
         return summary
+
+    def _enforce_rate_limit(self, requests_per_minute,window:int = 60):
+        """
+        限流处理
+        :param stampts_deque: 存放每次请求时间戳的队列
+        :param requests_per_minute: 每分钟调用模型次数限制 默认10
+        """
+        with self.lock:
+            now = time.time()
+
+            while self.stampts_deque and now - self.stampts_deque[0] > window:
+                self.stampts_deque.popleft() # 删除队首元素
+
+            if len(self.stampts_deque) >= requests_per_minute:
+                sleep_duration = window - (now - self.stampts_deque[0])
+                if sleep_duration > 0:
+                    time.sleep(sleep_duration)
+                now = time.time()
+                while self.stampts_deque and now - self.stampts_deque[0] > window:
+                    self.stampts_deque.popleft()
+
+            self.stampts_deque.append(now)
+
 
 
 # 4.图片存储（minio） & 替换
@@ -343,7 +369,7 @@ class MarkDownImageNode(BaseNode):
                                                                    imageinfo_list=imageinfo_list,
                                                                    vl_model=self.config.vl_model,
                                                                    requests_per_minute=self.config.requests_per_minute)
-        print("第三步",summaries)
+
         # 4.上传图片到Minio，替换MD中图片的路径，插入摘要信息
 
         # 5.备份替换后的MD文档
